@@ -1,18 +1,21 @@
 /*
  * secplus_receiver.h
  *
- * ESPHome component that decodes Security+ 2.0 (Manchester-encoded OOK)
- * transmissions from Chamberlain / LiftMaster / Craftsman garage door
- * remotes.
+ * ESPHome component that decodes Security+ 2.0 (Manchester-encoded OOK) and
+ * Security+ 1.0 (pulse-width ternary OOK) transmissions from Chamberlain /
+ * LiftMaster / Craftsman garage door remotes.
+ *
+ * Both decoders run on every burst of pulses. The 1.0 slicer is in
+ * secplus_v1.h.
  *
  * The component registers itself directly as a remote_receiver listener and
  * receives decoded pulse trains via on_receive(), so no on_raw lambda wiring
  * is needed in YAML. This mirrors the structure of the acurite component:
  *   https://github.com/swoboda1337/acurite-esphome
  *
- * The Manchester / Security+ v2 decode is implemented in secplus_receiver.cpp
- * on top of the upstream argilo/secplus C library (secplus.c / secplus.h),
- * which is downloaded at build time by __init__.py.
+ * The decoding is implemented in secplus_receiver.cpp on top of the upstream
+ * argilo/secplus C library (secplus.c / secplus.h), which is downloaded at
+ * build time by __init__.py.
  */
 
 #pragma once
@@ -27,6 +30,7 @@
 #include <vector>
 
 #include "remote_store.h"
+#include "secplus_v1.h"
 
 namespace esphome {
 namespace secplus_receiver {
@@ -41,8 +45,10 @@ class SecplusReceiverComponent
   void set_rolling_code_sensor(text_sensor::TextSensor *sensor) { this->rolling_code_sensor_ = sensor; }
   void set_remote_id_sensor(text_sensor::TextSensor *sensor) { this->remote_id_sensor_ = sensor; }
   void set_button_sensor(text_sensor::TextSensor *sensor) { this->button_sensor_ = sensor; }
+  void set_protocol_sensor(text_sensor::TextSensor *sensor) { this->protocol_sensor_ = sensor; }
   void set_fire_event(bool fire) { this->fire_event_ = fire; }
   // Only act on a code after it has been decoded from two packets in a row.
+  // This applies to Security+ 2.0. For 1.0 it is always required.
   void set_require_repeat(bool require) { this->require_repeat_ = require; }
 
   // ── Authentication (optional) ──────────────────────────────────────────────
@@ -54,7 +60,10 @@ class SecplusReceiverComponent
     this->store_.init(learn_slots);
   }
   // Remote fixed in YAML; must be called after set_authentication().
-  void add_static_remote(uint64_t fixed) { this->store_.add_static(fixed); }
+  // `protocol` is 1 for Security+ 1.0, 2 for Security+ 2.0.
+  void add_static_remote(uint64_t fixed, uint8_t protocol) {
+    this->store_.add_static(protocol == 1 ? Protocol::V1 : Protocol::V2, fixed);
+  }
   // One sensor per learnable slot, in slot order.
   void add_slot_sensor(text_sensor::TextSensor *sensor) { this->slot_sensors_.push_back(sensor); }
 
@@ -73,22 +82,25 @@ class SecplusReceiverComponent
   void dump_config() override;
   bool on_receive(remote_base::RemoteReceiveData data) override;
 
-  // Automations subscribe here (via the trigger class below)
+  // Automations subscribe here (via the trigger classes below). In every
+  // callback `protocol` is 1 for Security+ 1.0 and 2 for Security+ 2.0.
+  // (fixed_data, remote_id, button, rolling, protocol)
   void add_on_remote_received_callback(
-      std::function<void(uint64_t, uint64_t, uint8_t, uint32_t)> &&callback) {
+      std::function<void(uint64_t, uint64_t, uint8_t, uint32_t, uint8_t)> &&callback) {
     this->remote_received_callback_.add(std::move(callback));
   }
 
-  // (fixed_data, remote_id, button, rolling, slot)
-  void add_on_authenticated_callback(std::function<void(uint64_t, uint64_t, uint8_t, uint32_t, uint8_t)> &&callback) {
+  // (fixed_data, remote_id, button, rolling, slot, protocol)
+  void add_on_authenticated_callback(
+      std::function<void(uint64_t, uint64_t, uint8_t, uint32_t, uint8_t, uint8_t)> &&callback) {
     this->authenticated_callback_.add(std::move(callback));
   }
-  // (fixed_data, rolling, slot): enrolled remote whose counter was not accepted
-  void add_on_rejected_callback(std::function<void(uint64_t, uint32_t, uint8_t)> &&callback) {
+  // (fixed_data, rolling, slot, protocol): enrolled remote whose counter was not accepted
+  void add_on_rejected_callback(std::function<void(uint64_t, uint32_t, uint8_t, uint8_t)> &&callback) {
     this->rejected_callback_.add(std::move(callback));
   }
-  // (fixed_data, slot)
-  void add_on_remote_learned_callback(std::function<void(uint64_t, uint8_t)> &&callback) {
+  // (fixed_data, slot, protocol)
+  void add_on_remote_learned_callback(std::function<void(uint64_t, uint8_t, uint8_t)> &&callback) {
     this->remote_learned_callback_.add(std::move(callback));
   }
 
@@ -101,24 +113,43 @@ class SecplusReceiverComponent
   // `gap_level`), pair it with its other half and decode.
   void end_frame_(int gap_level);
 
-  // Fire the sensors / log line once a Security+ v2 packet pair is decoded.
-  void publish_(uint32_t rolling, uint64_t fixed, uint32_t data, uint8_t frame_type);
+  // Look for Security+ 1.0 frames in the same burst of pulses.
+  void decode_v1_raw_(const int32_t *pulses, int n_pulses);
+  // Handle one candidate 1.0 frame: `n_pulses` pulses between two silences.
+  void v1_frame_(const int32_t *pulses, int n_pulses);
+
+  // A decoded code waiting for the next packet to repeat it.
+  struct PendingCode {
+    bool valid{false};
+    uint64_t fixed{0};
+    uint32_t rolling{0};
+    uint32_t data{0};
+    uint32_t ms{0};
+  };
+  // Record a decoded code in `pending`. Returns true if it repeats the code
+  // already there, recently enough.
+  bool confirm_repeat_(PendingCode &pending, uint64_t fixed, uint32_t rolling, uint32_t data);
+
+  // Fire the sensors / log line once a packet pair is decoded. `data` and
+  // `frame_type` are Security+ 2.0 only.
+  void publish_(Protocol protocol, uint32_t rolling, uint64_t fixed, uint32_t data, uint8_t frame_type);
 
   bool fire_event_{false};
   bool require_repeat_{false};
 
   // To prevent/limit duplicates
+  Protocol last_protocol{Protocol::V2};
   uint64_t last_fixed{0};
   uint32_t last_rolling{0};
 
-  CallbackManager<void(uint64_t, uint64_t, uint8_t, uint32_t)> remote_received_callback_{};
-  CallbackManager<void(uint64_t, uint64_t, uint8_t, uint32_t, uint8_t)> authenticated_callback_{};
-  CallbackManager<void(uint64_t, uint32_t, uint8_t)> rejected_callback_{};
-  CallbackManager<void(uint64_t, uint8_t)> remote_learned_callback_{};
+  CallbackManager<void(uint64_t, uint64_t, uint8_t, uint32_t, uint8_t)> remote_received_callback_{};
+  CallbackManager<void(uint64_t, uint64_t, uint8_t, uint32_t, uint8_t, uint8_t)> authenticated_callback_{};
+  CallbackManager<void(uint64_t, uint32_t, uint8_t, uint8_t)> rejected_callback_{};
+  CallbackManager<void(uint64_t, uint8_t, uint8_t)> remote_learned_callback_{};
 
   // ── Authentication state ───────────────────────────────────────────────────
   // Handle a packet while learn mode is open.
-  void handle_learn_(uint64_t fixed, uint32_t rolling);
+  void handle_learn_(Protocol protocol, uint64_t fixed, uint32_t rolling);
   // Write one slot to flash immediately and refresh its sensor.
   void save_slot_(size_t index);
   void publish_slot_(size_t index);
@@ -146,53 +177,59 @@ class SecplusReceiverComponent
   uint8_t frame1_[32]{};  // MAX_DECODED_BYTES
   int frame1_bits_{0};
   uint32_t frame1_ms_{0};
-  // The last decoded code, waiting for a repeat (require_repeat).
-  bool pending_valid_{false};
-  uint64_t pending_fixed_{0};
-  uint32_t pending_rolling_{0};
-  uint32_t pending_data_{0};
-  uint32_t pending_ms_{0};
+  // The last decoded 2.0 code, waiting for a repeat (require_repeat).
+  PendingCode pending_;
+
+  // ── Security+ 1.0 decoder state (kept apart from the 2.0 state) ────────────
+  // The last complete frame 1, waiting for its frame 2.
+  uint8_t v1_frame1_[V1_PAYLOAD_SYMBOLS]{};
+  bool v1_frame1_valid_{false};
+  uint32_t v1_frame1_ms_{0};
+  // The last decoded 1.0 code, waiting for a repeat (always required).
+  PendingCode v1_pending_;
 
   text_sensor::TextSensor *fixed_data_sensor_{nullptr};
   text_sensor::TextSensor *rolling_code_sensor_{nullptr};
   text_sensor::TextSensor *remote_id_sensor_{nullptr};
   text_sensor::TextSensor *button_sensor_{nullptr};
+  text_sensor::TextSensor *protocol_sensor_{nullptr};
 };
 
 
-class RemoteReceivedTrigger : public Trigger<uint64_t, uint64_t, uint8_t, uint32_t> {
+class RemoteReceivedTrigger : public Trigger<uint64_t, uint64_t, uint8_t, uint32_t, uint8_t> {
  public:
   explicit RemoteReceivedTrigger(SecplusReceiverComponent *parent) {
     parent->add_on_remote_received_callback(
-        [this](uint64_t fixed_data, uint64_t remote_id, uint8_t button, uint32_t rolling) {
-          this->trigger(fixed_data, remote_id, button, rolling);
+        [this](uint64_t fixed_data, uint64_t remote_id, uint8_t button, uint32_t rolling, uint8_t protocol) {
+          this->trigger(fixed_data, remote_id, button, rolling, protocol);
         });
   }
 };
 
-class AuthenticatedTrigger : public Trigger<uint64_t, uint64_t, uint8_t, uint32_t, uint8_t> {
+class AuthenticatedTrigger : public Trigger<uint64_t, uint64_t, uint8_t, uint32_t, uint8_t, uint8_t> {
  public:
   explicit AuthenticatedTrigger(SecplusReceiverComponent *parent) {
-    parent->add_on_authenticated_callback(
-        [this](uint64_t fixed_data, uint64_t remote_id, uint8_t button, uint32_t rolling, uint8_t slot) {
-          this->trigger(fixed_data, remote_id, button, rolling, slot);
-        });
+    parent->add_on_authenticated_callback([this](uint64_t fixed_data, uint64_t remote_id, uint8_t button,
+                                                 uint32_t rolling, uint8_t slot, uint8_t protocol) {
+      this->trigger(fixed_data, remote_id, button, rolling, slot, protocol);
+    });
   }
 };
 
-class RejectedTrigger : public Trigger<uint64_t, uint32_t, uint8_t> {
+class RejectedTrigger : public Trigger<uint64_t, uint32_t, uint8_t, uint8_t> {
  public:
   explicit RejectedTrigger(SecplusReceiverComponent *parent) {
-    parent->add_on_rejected_callback(
-        [this](uint64_t fixed_data, uint32_t rolling, uint8_t slot) { this->trigger(fixed_data, rolling, slot); });
+    parent->add_on_rejected_callback([this](uint64_t fixed_data, uint32_t rolling, uint8_t slot, uint8_t protocol) {
+      this->trigger(fixed_data, rolling, slot, protocol);
+    });
   }
 };
 
-class RemoteLearnedTrigger : public Trigger<uint64_t, uint8_t> {
+class RemoteLearnedTrigger : public Trigger<uint64_t, uint8_t, uint8_t> {
  public:
   explicit RemoteLearnedTrigger(SecplusReceiverComponent *parent) {
     parent->add_on_remote_learned_callback(
-        [this](uint64_t fixed_data, uint8_t slot) { this->trigger(fixed_data, slot); });
+        [this](uint64_t fixed_data, uint8_t slot, uint8_t protocol) { this->trigger(fixed_data, slot, protocol); });
   }
 };
 

@@ -4,8 +4,8 @@
 Compiles tests/host/secplus_host.yaml into an ordinary program, runs it, and
 drives it over the real ESPHome native API the way Home Assistant would:
 pressing buttons, calling actions, and reading sensor states and events.
-Remote presses are injected as genuine Security+ 2.0 pulse trains, so the
-Manchester decoder, authentication, learn mode, and flash persistence are all
+Remote presses are injected as genuine Security+ 2.0 and 1.0 pulse trains, so
+both decoders, authentication, learn mode, and flash persistence are all
 exercised. No ESP32 or radio is needed. The radio itself is NOT tested.
 
 Requirements: Python with `esphome` installed (it brings `aioesphomeapi`) and
@@ -40,6 +40,13 @@ REPEAT_WINDOW = 1.5  # must match REPEAT_WINDOW_MS in secplus_receiver.cpp
 REMOTE_A = 70678577664
 REMOTE_B = 62088643072
 STATIC_REMOTE = 123456789  # listed under `remotes:`; slot 3 after the 2 learn slots
+
+# Security+ 1.0. All values are made up.
+V1_REMOTE = 1122334455
+V1_REMOTE_B = 2233445566
+V1_STATIC = 987654321  # listed under `remotes:` with `protocol: 1.0`; slot 4
+V1_PRESS = 3  # counts per press: must match COUNTS_PER_PRESS_V1 in remote_store.h
+V1_REAL_PRESS = "1|2|1|2|1|2"  # frames alternate, each delivered as its own burst
 
 
 class Device:
@@ -157,6 +164,42 @@ class Device:
         await self.client.execute_service(
             self.services["inject"], {"fixed": str(fixed), "rolling": rolling, "frames": frames}
         )
+
+    async def inject_v1(self, fixed: int, rolling: int, frames: str, stretch: int = 0) -> None:
+        """Feed chosen Security+ 1.0 frames (see host_harness.h)."""
+        await self.client.execute_service(
+            self.services["inject_v1"],
+            {"fixed": str(fixed), "rolling": str(rolling), "frames": frames, "stretch": stretch},
+        )
+
+    async def press_v1(self, fixed: int, rolling: int) -> dict[str, str]:
+        """Simulate a Security+ 1.0 press; return the esphome.secplus_received event data."""
+        start = len(self.events)
+        await self.inject_v1(fixed, rolling, V1_REAL_PRESS)
+
+        def find():
+            for event in self.events[start:]:
+                if (
+                    event.service == "esphome.secplus_received"
+                    and event.data.get("protocol") == "1.0"
+                    and event.data.get("fixed_data") == str(fixed)
+                    and event.data.get("rolling_code") == str(rolling)
+                ):
+                    return event.data
+            return None
+
+        return await self.wait_for(find, f"1.0 event for fixed={fixed} rolling={rolling}")
+
+    def protocol_events(self, start: int) -> list[tuple[str, str]]:
+        """(trigger, protocol variable) of every trigger fired since event index `start`."""
+        return [
+            (e.service.removeprefix("esphome.proto_"), e.data.get("protocol"))
+            for e in self.events[start:]
+            if e.service.startswith("esphome.proto_")
+        ]
+
+    def sensor(self, name: str) -> str | None:
+        return self.states.get(self.keys[name])
 
     async def set_require_repeat(self, enabled: bool) -> None:
         await self.client.execute_service(self.services["set_require_repeat"], {"enabled": enabled})
@@ -310,7 +353,7 @@ async def test_learn_needs_two_presses(dev: Device) -> None:
     expect_auth(await dev.press(REMOTE_A, 102), None)  # enrolling never authenticates
     await dev.wait_slot(1, str(REMOTE_A))
     learned = await dev.wait_for(dev.learned_events, "learned event")
-    assert learned[-1] == {"fixed_data": str(REMOTE_A), "slot": "1"}, learned
+    assert learned[-1] == {"fixed_data": str(REMOTE_A), "slot": "1", "protocol": "2.0"}, learned
     # on_remote_learned fired; enrolling presses reach on_remote_received only.
     await dev.wait_for(
         lambda: [e.data for e in dev.events if e.service == "esphome.test_learned"],
@@ -434,7 +477,7 @@ async def test_survives_restart(dev: Device) -> None:
 async def test_forget_slot(dev: Device) -> None:
     await learn(dev, REMOTE_B, 700)
     await dev.wait_slot(2, str(REMOTE_B))
-    for bad_slot in (0, 4, 257, -255):  # must not wrap onto slot 1
+    for bad_slot in (0, 5, 257, -255):  # must not wrap onto slot 1
         await dev.forget(bad_slot)
     await asyncio.sleep(0.2)
     assert dev.slot(1) == str(REMOTE_A)
@@ -516,6 +559,191 @@ async def test_learned_copy_of_static_remote_is_merged_at_boot(dev: Device) -> N
     expect_auth(await dev.press(STATIC_REMOTE, 9001), 3)
 
 
+# ── Security+ 1.0. Learn slots are empty when these start. ───────────────────
+
+
+async def test_v1_decode_and_unknown_remote(dev: Device) -> None:
+    start = len(dev.events)
+    event = await dev.press_v1(V1_REMOTE, 1000)  # proves the pulse train decodes
+    expect_auth(event, None)
+    await dev.wait_for(lambda: dev.sensor("Fixed Data") == str(V1_REMOTE), "Fixed Data sensor")
+    await dev.wait_for(lambda: dev.sensor("Rolling Code") == "1000", "Rolling Code sensor")
+    await dev.wait_for(lambda: dev.sensor("Protocol") == "1.0", "Protocol sensor")
+    # Six frames are three packets, but one press is reported once.
+    assert await dev.decoded_since(start) == [(V1_REMOTE, 1000)]
+    assert dev.protocol_events(start) == [("received", "1")], dev.protocol_events(start)
+
+    start = len(dev.events)
+    event = await dev.press(REMOTE_B, 800)
+    assert event.get("protocol") == "2.0", event
+    await dev.wait_for(lambda: dev.sensor("Protocol") == "2.0", "Protocol sensor")
+    assert dev.protocol_events(start) == [("received", "2")], dev.protocol_events(start)
+
+
+async def test_v1_always_needs_a_repeat(dev: Device) -> None:
+    await dev.set_require_repeat(False)  # applies to 2.0 only
+    start = len(dev.events)
+    await dev.inject_v1(V1_REMOTE, 1010, "1|2")  # one packet is not enough
+    await dev.inject_v1(V1_REMOTE, 1012, "1|2")  # a different code does not confirm it
+    assert await dev.decoded_since(start) == []
+    await dev.inject_v1(V1_REMOTE, 1012, "1|2")
+    assert await dev.decoded_since(start) == [(V1_REMOTE, 1012)]
+    await dev.inject_v1(V1_REMOTE, 1014, "1|2")
+    await asyncio.sleep(REPEAT_WINDOW + 0.3)
+    await dev.inject_v1(V1_REMOTE, 1014, "1|2")  # too late to count as a repeat
+    assert await dev.decoded_since(start) == [(V1_REMOTE, 1012)]
+    await dev.inject(DECODER_REMOTE, 1100, "12")  # a single 2.0 packet does decode now
+    assert await dev.decoded_since(start) == [(V1_REMOTE, 1012), (DECODER_REMOTE, 1100)]
+    await dev.set_require_repeat(True)
+    await asyncio.sleep(REPEAT_WINDOW + 0.3)  # so the next scenario starts afresh
+
+
+async def test_v1_rejects_damaged_frames(dev: Device) -> None:
+    start = len(dev.events)
+    for frames in (
+        "1|t|1|t",  # frame 2 cut to 40 pulses, as at the end of a press
+        "n|2|n|2",  # noise in front of frame 1: 43 pulses
+        "1|N|1|N",  # noise in front of frame 2
+        "1|b|1|b",  # one pulse of no valid width
+        "o|O|o|O",  # valid frames that decode to an odd rolling code
+        "1|1|1|1",  # frame 2 never arrives
+        "2|2|2|2",  # frame 1 never arrives
+    ):
+        await dev.inject_v1(V1_REMOTE, 1020, frames)
+        assert await dev.decoded_since(start) == [], frames
+    await dev.inject_v1(V1_REMOTE, 1020, V1_REAL_PRESS, stretch=250)  # every pulse off by 0.25 ms
+    assert await dev.decoded_since(start) == []
+    assert not dev.protocol_events(start)
+    await dev.inject_v1(V1_REMOTE, 1020, V1_REAL_PRESS, stretch=100)  # within tolerance
+    assert await dev.decoded_since(start) == [(V1_REMOTE, 1020)]
+
+
+async def test_v1_frame_pairing(dev: Device) -> None:
+    start = len(dev.events)
+    # The burst starts mid-packet and a stray frame 2 sits between two packets.
+    await dev.inject_v1(V1_REMOTE, 1030, "2|1|2|2|1|2")
+    assert await dev.decoded_since(start) == [(V1_REMOTE, 1030)]
+
+    # A frame 1 is used once: the second frame 2 does not make a second packet.
+    await dev.inject_v1(V1_REMOTE, 1032, "1|2|2")
+    assert await dev.decoded_since(start) == [(V1_REMOTE, 1030)]
+    # Frame 2 pairs only with a recent frame 1.
+    await dev.inject_v1(V1_REMOTE, 1032, "1")
+    await asyncio.sleep(PAIR_TIMEOUT + 0.2)
+    await dev.inject_v1(V1_REMOTE, 1032, "2")
+    assert await dev.decoded_since(start) == [(V1_REMOTE, 1030)]
+    await dev.inject_v1(V1_REMOTE, 1032, "1|2")  # the repeat of the first packet
+    assert await dev.decoded_since(start) == [(V1_REMOTE, 1030), (V1_REMOTE, 1032)]
+
+    # All frames in one burst, separated by silence (a long receiver idle time).
+    await dev.inject_v1(V1_REMOTE, 1034, "1 2 1 2")
+    assert (await dev.decoded_since(start))[-1] == (V1_REMOTE, 1034)
+
+
+async def test_v1_learn_and_authenticate(dev: Device) -> None:
+    start = len(dev.events)
+    dev.push_button("Learn Remote")
+    await asyncio.sleep(0.2)
+    expect_auth(await dev.press_v1(V1_REMOTE, 2000), None)
+    await asyncio.sleep(0.2)
+    assert dev.slot(1) == "empty"  # one press is not enough
+    expect_auth(await dev.press_v1(V1_REMOTE, 2002), None)  # enrolling never authenticates
+    await dev.wait_slot(1, f"v1:{V1_REMOTE}")
+    learned = await dev.wait_for(
+        lambda: [e.data for e in dev.events[start:] if e.service == "esphome.secplus_remote_learned"],
+        "learned event",
+    )
+    assert learned == [{"fixed_data": str(V1_REMOTE), "slot": "1", "protocol": "1.0"}], learned
+    await dev.wait_for(lambda: ("learned", "1") in dev.protocol_events(start), "on_remote_learned")
+
+    start = len(dev.events)
+    event = await dev.press_v1(V1_REMOTE, 2006)  # a real remote steps by 2 and 4 in turn
+    expect_auth(event, 1)
+    await dev.wait_triggers(
+        2006, [("received", {"rolling": "2006"}), ("authenticated", {"rolling": "2006", "slot": "1"})]
+    )
+    expect_auth(await dev.press_v1(V1_STATIC + 1, 50), None)  # unknown remote in between
+    expect_auth(await dev.press_v1(V1_REMOTE, 2006), None)  # replay of an accepted code
+    expect_auth(await dev.press_v1(V1_REMOTE, 2002), None)  # replay of an older code
+    await dev.wait_for(
+        lambda: dev.protocol_events(start).count(("rejected", "1")) == 2, "on_rejected twice"
+    )
+    assert dev.protocol_events(start).count(("authenticated", "1")) == 1
+
+    # The window is in presses, and a 1.0 press is worth V1_PRESS counts.
+    last = 2006
+    expect_auth(await dev.press_v1(V1_REMOTE, last + WINDOW * V1_PRESS + 2), None)  # just beyond it
+    expect_auth(await dev.press_v1(V1_REMOTE, last + WINDOW * V1_PRESS), 1)  # edge of the window
+
+
+async def test_v1_and_v2_do_not_match_each_other(dev: Device) -> None:
+    last = 2006 + WINDOW * V1_PRESS  # stored 1.0 counter of V1_REMOTE
+    # The enrolled 1.0 fixed code, sent as a 2.0 packet with the next counter.
+    event = await dev.press(V1_REMOTE, last + 2)
+    assert event.get("protocol") == "2.0", event
+    expect_auth(event, None)
+    expect_auth(await dev.press_v1(V1_REMOTE, last + 2), 1)  # and the 1.0 counter did not move
+
+    # The static 2.0 fixed code (stored counter 9001), sent as a 1.0 packet.
+    expect_auth(await dev.press_v1(STATIC_REMOTE, 9004), None)
+    expect_auth(await dev.press(STATIC_REMOTE, 9002), 3)
+
+    # The static 1.0 remote: first use is trusted, for 1.0 packets only.
+    expect_auth(await dev.press(V1_STATIC, 300), None)
+    expect_auth(await dev.press_v1(V1_STATIC, 300), 4)
+    expect_auth(await dev.press(V1_STATIC, 302), None)
+    expect_auth(await dev.press_v1(V1_STATIC, 300), None)  # replay
+    expect_auth(await dev.press_v1(V1_STATIC, 302), 4)
+
+    # Learn mode: a 2.0 press and a 1.0 press of the same number confirm nothing.
+    dev.push_button("Learn Remote")
+    await asyncio.sleep(0.2)
+    expect_auth(await dev.press(444555666, 10), None)
+    expect_auth(await dev.press_v1(444555666, 12), None)
+    expect_auth(await dev.press(444555666, 11), None)
+    await asyncio.sleep(0.2)
+    assert dev.slot(2) == "empty"
+    dev.push_button("Stop Learning")
+    await asyncio.sleep(0.2)
+
+
+async def test_v1_survives_restart_with_32_bit_counter(dev: Device) -> None:
+    high = 4_000_000_000  # far above the 28 bits of a 2.0 counter
+    dev.push_button("Learn Remote")
+    await asyncio.sleep(0.2)
+    expect_auth(await dev.press_v1(V1_REMOTE_B, high), None)
+    expect_auth(await dev.press_v1(V1_REMOTE_B, high + 2), None)
+    await dev.wait_slot(2, f"v1:{V1_REMOTE_B}")
+    expect_auth(await dev.press_v1(V1_REMOTE_B, high + 4), 2)
+
+    await dev.restart(kill=True)  # like a power cut
+    await dev.wait_slot(1, f"v1:{V1_REMOTE}")
+    await dev.wait_slot(2, f"v1:{V1_REMOTE_B}")
+    expect_auth(await dev.press_v1(V1_REMOTE_B, high + 2), None)  # counter persisted: a replay
+    # If the counter were cut to 28 bits, this one would look 2 counts ahead.
+    expect_auth(await dev.press_v1(V1_REMOTE_B, high + 6 - (1 << 28)), None)
+    expect_auth(await dev.press_v1(V1_REMOTE_B, high + 6), 2)
+    # Its low 28 bits as a 2.0 packet: still not a 2.0 remote.
+    expect_auth(await dev.press(V1_REMOTE_B, (high + 8) & 0x0FFFFFFF), None)
+
+    # On disk: the whole counter, and the 1.0 flag next to the two old flags.
+    await dev.stop()
+    records = read_prefs(Path(dev.prefdir) / "secplus-host.prefs")
+    slot2_key = (fnv1("secplus_receiver_slot") + 1) & 0xFFFFFFFF
+    assert struct.unpack(SLOT_RECORD, records[slot2_key]) == (V1_REMOTE_B, high + 6, 0x07), records[slot2_key]
+    await dev.start()
+
+    await dev.forget(1)
+    await dev.wait_slot(1, "empty")
+    last = 2006 + WINDOW * V1_PRESS + 2
+    expect_auth(await dev.press_v1(V1_REMOTE, last + 2), None)  # revoked
+    expect_auth(await dev.press_v1(V1_REMOTE_B, high + 8), 2)  # other slot untouched
+    dev.push_button("Forget All Remotes")
+    await dev.wait_slot(2, "empty")
+    expect_auth(await dev.press_v1(V1_REMOTE_B, high + 10), None)
+    expect_auth(await dev.press_v1(V1_STATIC, 304), 4)  # static remote remains
+
+
 SCENARIOS = [
     test_boot_state,
     test_decode_and_unknown_remote,
@@ -540,6 +768,13 @@ SCENARIOS = [
     test_forget_slot,
     test_slots_full_then_forget_all,
     test_learned_copy_of_static_remote_is_merged_at_boot,
+    test_v1_decode_and_unknown_remote,
+    test_v1_always_needs_a_repeat,
+    test_v1_rejects_damaged_frames,
+    test_v1_frame_pairing,
+    test_v1_learn_and_authenticate,
+    test_v1_and_v2_do_not_match_each_other,
+    test_v1_survives_restart_with_32_bit_counter,
 ]
 
 

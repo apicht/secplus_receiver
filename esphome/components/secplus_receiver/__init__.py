@@ -1,9 +1,11 @@
 """
 ESPHome external component: secplus_receiver
 
-Decodes Security+ 2.0 (Manchester-encoded OOK) transmissions from
-Chamberlain / LiftMaster / Craftsman garage door remotes using a CC1101
-transceiver and the remote_receiver component.
+Decodes Security+ 2.0 (Manchester-encoded OOK) and Security+ 1.0 (ternary
+pulse-width OOK) transmissions from Chamberlain / LiftMaster / Craftsman
+garage door remotes using a CC1101 transceiver and the remote_receiver
+component. Both protocols are always decoded; triggers and events carry a
+`protocol` value (1 or 2 in triggers, "1.0" or "2.0" in events).
 
 The component attaches itself directly to a remote_receiver as a listener
 (no on_raw lambda required), matching the structure of the acurite component:
@@ -47,8 +49,10 @@ Optional authentication (allowlist + rolling-counter replay protection):
         window: 1024          # how far ahead of the stored counter a code may be
         learn_timeout: 30s
         remotes:              # optional remotes fixed in YAML
-          - 70678577664
-      on_authenticated:       # (fixed_data, remote_id, button, rolling, slot)
+          - 70678577664       # a plain number is a Security+ 2.0 fixed code
+          - fixed: 1234567890 # a Security+ 1.0 remote
+            protocol: 1.0
+      on_authenticated:       # (fixed_data, remote_id, button, rolling, slot, protocol)
         then:
           - logger.log: "known remote pressed"
 
@@ -61,7 +65,9 @@ Optional authentication (allowlist + rolling-counter replay protection):
 A corrupted reception can decode to a plausible wrong code, so with
 authentication a code is acted on only after two packets in a row decode to
 it (a remote repeats its packet while the button is held). Set
-`require_repeat: true` / `false` to choose this explicitly.
+`require_repeat: true` / `false` to choose this explicitly for Security+ 2.0.
+Security+ 1.0 packets carry no check at all, so for them the repeat is always
+required.
 
 Actions: secplus_receiver.learn, secplus_receiver.stop_learn,
 secplus_receiver.forget (slot: N), secplus_receiver.forget_all.
@@ -90,16 +96,17 @@ AUTO_LOAD = ["text_sensor"]
 secplus_ns = cg.esphome_ns.namespace("secplus_receiver")
 SecplusReceiverComponent = secplus_ns.class_("SecplusReceiverComponent", cg.Component)
 
-# Trigger for on_remote_received: passes (fixed_data, remote_id, button, rolling)
+# Trigger for on_remote_received: passes (fixed_data, remote_id, button, rolling, protocol)
 RemoteReceivedTrigger = secplus_ns.class_(
     "RemoteReceivedTrigger",
-    automation.Trigger.template(cg.uint64, cg.uint64, cg.uint8, cg.uint32),
+    automation.Trigger.template(cg.uint64, cg.uint64, cg.uint8, cg.uint32, cg.uint8),
 )
 
 CONF_FIXED_DATA_SENSOR   = "fixed_data_sensor"
 CONF_ROLLING_CODE_SENSOR = "rolling_code_sensor"
 CONF_REMOTE_ID_SENSOR = "remote_id_sensor"
 CONF_BUTTON_SENSOR = "button_sensor"
+CONF_PROTOCOL_SENSOR = "protocol_sensor"
 CONF_FIRE_EVENT = "fire_homeassistant_event"
 CONF_REQUIRE_REPEAT = "require_repeat"
 CONF_ON_REMOTE_RECEIVED = "on_remote_received"
@@ -113,20 +120,22 @@ CONF_LEARN_TIMEOUT = "learn_timeout"
 CONF_SLOT_SENSORS = "slot_sensors"
 CONF_REMOTES = "remotes"
 CONF_SLOT = "slot"
+CONF_FIXED = "fixed"
+CONF_PROTOCOL = "protocol"
 # Internal: generated text sensor configs, one per learnable slot.
 CONF_SLOT_SENSOR_CONFIGS = "_slot_sensor_configs"
 
 AuthenticatedTrigger = secplus_ns.class_(
     "AuthenticatedTrigger",
-    automation.Trigger.template(cg.uint64, cg.uint64, cg.uint8, cg.uint32, cg.uint8),
+    automation.Trigger.template(cg.uint64, cg.uint64, cg.uint8, cg.uint32, cg.uint8, cg.uint8),
 )
 RejectedTrigger = secplus_ns.class_(
     "RejectedTrigger",
-    automation.Trigger.template(cg.uint64, cg.uint32, cg.uint8),
+    automation.Trigger.template(cg.uint64, cg.uint32, cg.uint8, cg.uint8),
 )
 RemoteLearnedTrigger = secplus_ns.class_(
     "RemoteLearnedTrigger",
-    automation.Trigger.template(cg.uint64, cg.uint8),
+    automation.Trigger.template(cg.uint64, cg.uint8, cg.uint8),
 )
 
 LearnAction = secplus_ns.class_("LearnAction", automation.Action)
@@ -151,8 +160,45 @@ def _expand_slot_sensors(config: dict) -> dict:
     return config
 
 
+# Protocol numbers as the C++ side uses them (Protocol enum, trigger variable).
+PROTOCOL_V1 = 1
+PROTOCOL_V2 = 2
+# A Security+ 2.0 fixed code is 40 bits. A 1.0 fixed code is 20 ternary digits.
+MAX_FIXED = {PROTOCOL_V1: 3**20 - 1, PROTOCOL_V2: (1 << 40) - 1}
+
+
+def _validate_protocol(value) -> int:
+    """Accept 1, 1.0, "1.0", "v1" (and the same for 2) and return 1 or 2."""
+    text = str(value).strip().lower().removeprefix("v")
+    if text in ("1", "1.0"):
+        return PROTOCOL_V1
+    if text in ("2", "2.0"):
+        return PROTOCOL_V2
+    raise cv.Invalid(f"Unknown protocol '{value}': use 1.0 or 2.0")
+
+
+def _validate_remote(value) -> dict:
+    """A remote is a plain fixed code (Security+ 2.0) or {fixed, protocol}."""
+    if isinstance(value, dict):
+        remote = cv.Schema(
+            {
+                cv.Required(CONF_FIXED): cv.int_range(min=0),
+                cv.Optional(CONF_PROTOCOL, default=PROTOCOL_V2): _validate_protocol,
+            }
+        )(value)
+    else:
+        remote = {CONF_FIXED: cv.int_range(min=0)(value), CONF_PROTOCOL: PROTOCOL_V2}
+    limit = MAX_FIXED[remote[CONF_PROTOCOL]]
+    if remote[CONF_FIXED] > limit:
+        raise cv.Invalid(
+            f"Fixed code {remote[CONF_FIXED]} is too large for Security+ "
+            f"{remote[CONF_PROTOCOL]}.0 (maximum {limit})"
+        )
+    return remote
+
+
 def _validate_authentication(config: dict) -> dict:
-    remotes = config[CONF_REMOTES]
+    remotes = [(r[CONF_PROTOCOL], r[CONF_FIXED]) for r in config[CONF_REMOTES]]
     if len(set(remotes)) != len(remotes):
         raise cv.Invalid("Duplicate fixed code", path=[CONF_REMOTES])
     if config[CONF_MAX_REMOTES] == 0 and not remotes:
@@ -166,16 +212,16 @@ AUTHENTICATION_SCHEMA = cv.All(
     cv.Schema(
         {
             cv.Optional(CONF_MAX_REMOTES, default=8): cv.int_range(min=0, max=32),
-            # The rolling code is a 28-bit counter that rises by one per press.
+            # In presses. A 2.0 counter rises by 1 per press, a 1.0 counter by
+            # 3; the C++ side scales the window to match.
             cv.Optional(CONF_WINDOW, default=1024): cv.int_range(min=1, max=65535),
             cv.Optional(CONF_LEARN_TIMEOUT, default="30s"): cv.All(
                 cv.positive_time_period_milliseconds,
                 cv.Range(min=cv.TimePeriod(seconds=1)),
             ),
             cv.Optional(CONF_SLOT_SENSORS, default=True): cv.boolean,
-            # Fixed codes are 40 bits.
             cv.Optional(CONF_REMOTES, default=[]): cv.All(
-                cv.ensure_list(cv.int_range(min=0, max=(1 << 40) - 1)),
+                cv.ensure_list(_validate_remote),
                 cv.Length(max=32),
             ),
         }
@@ -226,10 +272,16 @@ CONFIG_SCHEMA = cv.All(
             icon="mdi:button-pointer",
         ),
 
+        # "1.0" or "2.0", for the code the other sensors show.
+        cv.Optional(CONF_PROTOCOL_SENSOR): text_sensor.text_sensor_schema(
+            icon="mdi:numeric",
+        ),
+
         cv.Optional(CONF_FIRE_EVENT, default=False): cv.boolean,
 
         # Act on a code only after two packets in a row decode to it. When
         # omitted it is on if authentication is configured, otherwise off.
+        # Security+ 2.0 only: a 1.0 code always needs the second packet.
         cv.Optional(CONF_REQUIRE_REPEAT): cv.boolean,
 
         cv.Optional(CONF_ON_REMOTE_RECEIVED): automation.validate_automation(
@@ -418,6 +470,10 @@ async def to_code(config: dict) -> None:
         sens = await text_sensor.new_text_sensor(button_config)
         cg.add(var.set_button_sensor(sens))
 
+    if protocol_config := config.get(CONF_PROTOCOL_SENSOR):
+        sens = await text_sensor.new_text_sensor(protocol_config)
+        cg.add(var.set_protocol_sensor(sens))
+
     if config.get(CONF_FIRE_EVENT):
         cg.add(var.set_fire_event(True))
 
@@ -432,8 +488,12 @@ async def to_code(config: dict) -> None:
                 auth_config[CONF_LEARN_TIMEOUT],
             )
         )
-        for fixed in auth_config[CONF_REMOTES]:
-            cg.add(var.add_static_remote(cg.RawExpression(f"{fixed}ULL")))
+        for remote in auth_config[CONF_REMOTES]:
+            cg.add(
+                var.add_static_remote(
+                    cg.RawExpression(f"{remote[CONF_FIXED]}ULL"), remote[CONF_PROTOCOL]
+                )
+            )
         for slot_config in auth_config.get(CONF_SLOT_SENSOR_CONFIGS, []):
             sens = await text_sensor.new_text_sensor(slot_config)
             cg.add(var.add_slot_sensor(sens))
@@ -447,13 +507,22 @@ async def to_code(config: dict) -> None:
                 (cg.uint8, "button"),
                 (cg.uint32, "rolling"),
                 (cg.uint8, "slot"),
+                (cg.uint8, "protocol"),
             ],
         ),
         (
             CONF_ON_REJECTED,
-            [(cg.uint64, "fixed_data"), (cg.uint32, "rolling"), (cg.uint8, "slot")],
+            [
+                (cg.uint64, "fixed_data"),
+                (cg.uint32, "rolling"),
+                (cg.uint8, "slot"),
+                (cg.uint8, "protocol"),
+            ],
         ),
-        (CONF_ON_REMOTE_LEARNED, [(cg.uint64, "fixed_data"), (cg.uint8, "slot")]),
+        (
+            CONF_ON_REMOTE_LEARNED,
+            [(cg.uint64, "fixed_data"), (cg.uint8, "slot"), (cg.uint8, "protocol")],
+        ),
     ):
         for conf in config.get(conf_key, []):
             trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
@@ -468,6 +537,7 @@ async def to_code(config: dict) -> None:
                 (cg.uint64, "remote_id"),
                 (cg.uint8, "button"),
                 (cg.uint32, "rolling"),
+                (cg.uint8, "protocol"),
             ],
             conf,
         )

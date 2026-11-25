@@ -5,7 +5,8 @@
 # run_host_tests.py compiles and drives it; see the README.
 #
 # The `press` action stands in for a remote: it injects a real Security+ 2.0
-# transmission (built by host_harness.h) into the component.
+# transmission (built by host_harness.h) into the component. `inject_v1` does
+# the same for Security+ 1.0.
 
 esphome:
   name: secplus-host
@@ -50,6 +51,16 @@ api:
       then:
         - lambda: |-
             secplus_test_inject(id(rx), strtoull(fixed.c_str(), nullptr, 10), (uint32_t) rolling, frames);
+    - action: inject_v1   # Security+ 1.0 frames; see host_harness.h
+      variables:
+        fixed: string
+        rolling: string   # text: a 1.0 rolling code is 32 bits, unsigned
+        frames: string
+        stretch: int
+      then:
+        - lambda: |-
+            secplus_test_inject_v1(id(rx), (uint32_t) strtoul(fixed.c_str(), nullptr, 10),
+                                   (uint32_t) strtoul(rolling.c_str(), nullptr, 10), frames, stretch);
     - action: set_require_repeat
       variables:
         enabled: bool
@@ -73,6 +84,8 @@ secplus_receiver:
     name: Fixed Data
   rolling_code_sensor:
     name: Rolling Code
+  protocol_sensor:
+    name: Protocol
   fire_homeassistant_event: true
   authentication:
     max_remotes: 2
@@ -80,29 +93,48 @@ secplus_receiver:
     learn_timeout: 2s
     remotes:
       - 123456789   # static remote, becomes slot 3
+      - fixed: 987654321   # static Security+ 1.0 remote, becomes slot 4
+        protocol: 1.0
   # Each trigger reports itself as an event so the tests can see it fire.
+  # The esphome.proto_* events carry each trigger's `protocol` variable.
   on_remote_received:
     - homeassistant.event:
         event: esphome.test_received
         data:
           rolling: !lambda "return (int) rolling;"
+    - homeassistant.event:
+        event: esphome.proto_received
+        data:
+          protocol: !lambda "return (int) protocol;"
   on_authenticated:
     - homeassistant.event:
         event: esphome.test_authenticated
         data:
           rolling: !lambda "return (int) rolling;"
           slot: !lambda "return (int) slot;"
+    - homeassistant.event:
+        event: esphome.proto_authenticated
+        data:
+          protocol: !lambda "return (int) protocol;"
   on_rejected:
     - homeassistant.event:
         event: esphome.test_rejected
         data:
           rolling: !lambda "return (int) rolling;"
           slot: !lambda "return (int) slot;"
+    - homeassistant.event:
+        event: esphome.proto_rejected
+        data:
+          protocol: !lambda "return (int) protocol;"
   on_remote_learned:
     - homeassistant.event:
         event: esphome.test_learned
         data:
           slot: !lambda "return (int) slot;"
+    - homeassistant.event:
+        event: esphome.proto_learned
+        data:
+          protocol: !lambda "return (int) protocol;"
 
 button:
   - platform: template
