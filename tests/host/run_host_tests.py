@@ -744,6 +744,40 @@ async def test_v1_survives_restart_with_32_bit_counter(dev: Device) -> None:
     expect_auth(await dev.press_v1(V1_STATIC, 304), 4)  # static remote remains
 
 
+async def test_v1_counter_wraps_past_zero(dev: Device) -> None:
+    top = 1 << 32  # the counter is pressed from just below this to just above 0
+    dev.push_button("Learn Remote")
+    await asyncio.sleep(0.2)
+    expect_auth(await dev.press_v1(V1_REMOTE_B, top - 10), None)
+    expect_auth(await dev.press_v1(V1_REMOTE_B, top - 6), None)
+    await dev.wait_slot(1, f"v1:{V1_REMOTE_B}")
+    expect_auth(await dev.press_v1(V1_REMOTE_B, top - 4), 1)
+    expect_auth(await dev.press_v1(V1_REMOTE_B, top - 2), 1)  # the highest code there is
+    expect_auth(await dev.press_v1(V1_REMOTE_B, 2), 1)  # wrapped: 4 counts on
+    expect_auth(await dev.press_v1(V1_REMOTE_B, top - 2), None)  # now behind: a replay
+    expect_auth(await dev.press_v1(V1_REMOTE_B, 2), None)
+    expect_auth(await dev.press_v1(V1_REMOTE_B, 4), 1)
+
+    # A counter saved just below the top still accepts the wrapped code after
+    # a power cut, up to the edge of the window and not beyond.
+    dev.push_button("Forget All Remotes")
+    await dev.wait_slot(1, "empty")
+    dev.push_button("Learn Remote")
+    await asyncio.sleep(0.2)
+    expect_auth(await dev.press_v1(V1_REMOTE_B, top - 10), None)
+    expect_auth(await dev.press_v1(V1_REMOTE_B, top - 6), None)
+    await dev.wait_slot(1, f"v1:{V1_REMOTE_B}")
+    await dev.restart(kill=True)
+    await dev.wait_slot(1, f"v1:{V1_REMOTE_B}")
+    reach = WINDOW * V1_PRESS
+    expect_auth(await dev.press_v1(V1_REMOTE_B, reach - 6 + 2), None)  # just beyond the window
+    expect_auth(await dev.press_v1(V1_REMOTE_B, reach - 6), 1)  # its edge, past zero
+    expect_auth(await dev.press_v1(V1_REMOTE_B, top - 4), None)
+
+    dev.push_button("Forget All Remotes")
+    await dev.wait_slot(1, "empty")
+
+
 SCENARIOS = [
     test_boot_state,
     test_decode_and_unknown_remote,
@@ -775,6 +809,7 @@ SCENARIOS = [
     test_v1_learn_and_authenticate,
     test_v1_and_v2_do_not_match_each_other,
     test_v1_survives_restart_with_32_bit_counter,
+    test_v1_counter_wraps_past_zero,
 ]
 
 

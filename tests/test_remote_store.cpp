@@ -523,6 +523,74 @@ static void test_v1_counter_is_32_bits() {
   }
 }
 
+// What the receiver sees of a counter that adds 3 per press and wraps at 32
+// bits: the lowest bit is not sent.
+static uint32_t v1_seen(uint32_t counter) { return counter & 0xFFFFFFFEu; }
+
+// A transmitter a few hundred presses below 2^32 is pressed until its counter
+// has gone past zero. (That a real transmitter wraps this way is assumed.)
+static void test_v1_counter_wraps_past_zero() {
+  int slot = -1;
+  uint32_t counter = 0u - 900u;  // made up
+
+  RemoteStore store;
+  store.init(1);
+  store.start_learn();
+  store.learn(V1, REMOTE_V1, v1_seen(counter), &slot);
+  counter += PRESS_V1;
+  CHECK(store.learn(V1, REMOTE_V1, v1_seen(counter), &slot) == LearnResult::LEARNED);
+
+  // Every press authenticates, before, across and after the wrap, and the
+  // code just used is never accepted again.
+  bool wrapped = false;
+  for (int press = 0; press < 600; press++) {
+    const uint32_t before = v1_seen(counter);
+    counter += PRESS_V1;
+    wrapped = wrapped || v1_seen(counter) < before;
+    CHECK(store.check(V1, REMOTE_V1, v1_seen(counter), WINDOW, &slot) == AuthResult::AUTHENTICATED);
+    CHECK(store.slot(0).rolling == v1_seen(counter));
+    CHECK(store.check(V1, REMOTE_V1, before, WINDOW, &slot) == AuthResult::REJECTED);
+    CHECK(store.check(V1, REMOTE_V1, v1_seen(counter), WINDOW, &slot) == AuthResult::REJECTED);
+  }
+  CHECK(wrapped && counter < 2000);
+  // Codes from before the wrap are behind, not ahead.
+  CHECK(store.check(V1, REMOTE_V1, 0xFFFFFFFEu, WINDOW, &slot) == AuthResult::REJECTED);
+  CHECK(store.check(V1, REMOTE_V1, v1_seen(0u - 900u), WINDOW, &slot) == AuthResult::REJECTED);
+
+  // The window reaches across the wrap and ends where it should.
+  RemoteStore edge;
+  edge.init(1);
+  edge.restore(0, RemoteSlot{REMOTE_V1, 0xFFFFFFF0u, SLOT_OCCUPIED | SLOT_HAS_COUNTER | SLOT_PROTOCOL_V1});
+  const uint32_t reach = WINDOW * PRESS_V1;  // even
+  CHECK(edge.check(V1, REMOTE_V1, 0xFFFFFFF0u + reach + 2, WINDOW, &slot) == AuthResult::REJECTED);
+  CHECK(edge.slot(0).rolling == 0xFFFFFFF0u);
+  CHECK(edge.check(V1, REMOTE_V1, 0xFFFFFFF0u + reach, WINDOW, &slot) == AuthResult::AUTHENTICATED);
+  CHECK(edge.slot(0).rolling == reach - 0x10u);
+
+  // Learning with the two presses on either side of the wrap.
+  RemoteStore learn;
+  learn.init(1);
+  learn.start_learn();
+  learn.learn(V1, REMOTE_V1, 0xFFFFFFFEu, &slot);
+  CHECK(learn.learn(V1, REMOTE_V1, 2, &slot) == LearnResult::LEARNED);
+  CHECK(learn.slot(0).rolling == 2);
+  CHECK(learn.check(V1, REMOTE_V1, 0xFFFFFFFEu, WINDOW, &slot) == AuthResult::REJECTED);
+  CHECK(learn.check(V1, REMOTE_V1, 4, WINDOW, &slot) == AuthResult::AUTHENTICATED);
+  // Backwards across the wrap is not a second press.
+  learn.start_learn();
+  learn.learn(V1, REMOTE_B, 2, &slot);
+  CHECK(learn.learn(V1, REMOTE_B, 0xFFFFFFFEu, &slot) == LearnResult::PENDING);
+
+  // Resync of an enrolled remote from a counter saved before the wrap.
+  RemoteStore resync;
+  resync.init(1);
+  resync.restore(0, RemoteSlot{REMOTE_V1, 0xFFFFFFF0u, SLOT_OCCUPIED | SLOT_HAS_COUNTER | SLOT_PROTOCOL_V1});
+  resync.start_learn();
+  resync.learn(V1, REMOTE_V1, 0x1000u, &slot);
+  CHECK(resync.learn(V1, REMOTE_V1, 0x1002u, &slot) == LearnResult::RESYNCED);
+  CHECK(resync.slot(0).rolling == 0x1002u);
+}
+
 static void test_v1_restore_from_flash() {
   const uint8_t both = SLOT_OCCUPIED | SLOT_HAS_COUNTER;
   const uint8_t both_v1 = both | SLOT_PROTOCOL_V1;
@@ -591,6 +659,7 @@ int main() {
   test_v1_learn_needs_two_presses_of_the_same_protocol();
   test_v1_window_and_replay();
   test_v1_counter_is_32_bits();
+  test_v1_counter_wraps_past_zero();
   test_v1_restore_from_flash();
 
   printf("%d checks, %d failures\n", checks, failures);
