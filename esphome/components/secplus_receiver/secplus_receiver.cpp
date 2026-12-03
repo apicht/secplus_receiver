@@ -3,6 +3,8 @@
  *
  * Decodes Manchester-encoded (G.E. Thomas convention) Security+ 2.0 pulse data
  * at 4000 baud and feeds the result to the upstream argilo/secplus decoder.
+ * Security+ 1.0 frames are sliced from the same pulses by secplus_v1.h; the
+ * rest of this comment describes 2.0.
  *
  * Input format (from remote_receiver via on_receive):
  *   int32_t durations in microseconds.
@@ -49,6 +51,12 @@ static const uint32_t PAIR_TIMEOUT_MS = 250;
 // With require_repeat, the same code must be decoded twice within this time.
 // A remote repeats its packet several times per press, well inside it.
 static const uint32_t REPEAT_WINDOW_MS = 1500;
+
+// Security+ 1.0: frame 2 starts about 100 ms after frame 1, and the frame 2
+// of the following packet about 300 ms after it.
+static const uint32_t V1_PAIR_TIMEOUT_MS = 250;
+
+static const char *protocol_name(Protocol protocol) { return protocol == Protocol::V1 ? "1.0" : "2.0"; }
 
 // Preamble: 0x0F Manchester-encoded = "1010101001010101" = 0xAA55
 static const int PREAMBLE_BITS = 16;
@@ -167,13 +175,16 @@ static int process_packet(const uint8_t *bits, int nbits, uint8_t *packet, int *
 
 // Preference keys. Learn slots are keyed by index so that changing
 // max_remotes keeps the slots that still exist. Static remotes are keyed by
-// their fixed code so reordering the YAML list keeps their counters.
+// their fixed code so reordering the YAML list keeps their counters. Static
+// 1.0 remotes have their own key space, so the same number configured for
+// both protocols gets two records.
 // This holds on platforms that look preferences up by key (ESP32, LibreTiny,
 // host). ESP8266 and RP2040 allocate preferences in creation order, so there
 // a change to max_remotes, to the static list, or to other components that
 // save state can discard the saved slots.
 static const uint32_t SLOT_PREF_BASE = fnv1_hash("secplus_receiver_slot");
 static const uint32_t STATIC_PREF_BASE = fnv1_hash("secplus_receiver_static");
+static const uint32_t STATIC_V1_PREF_BASE = fnv1_hash("secplus_receiver_static_v1");
 
 void SecplusReceiverComponent::setup() {
   if (!this->auth_enabled_) {
@@ -184,8 +195,9 @@ void SecplusReceiverComponent::setup() {
   for (size_t i = 0; i < n; i++) {
     uint32_t key;
     if (this->store_.is_static(i)) {
-      const uint64_t fixed = this->store_.slot(i).fixed;
-      key = fnv1_hash_extend(STATIC_PREF_BASE, fixed);
+      const RemoteSlot &slot = this->store_.slot(i);
+      const uint64_t fixed = slot.fixed;
+      key = fnv1_hash_extend(slot_protocol(slot) == Protocol::V1 ? STATIC_V1_PREF_BASE : STATIC_PREF_BASE, fixed);
     } else {
       key = SLOT_PREF_BASE + (uint32_t) i;
     }
@@ -200,8 +212,8 @@ void SecplusReceiverComponent::setup() {
     if (this->slot_prefs_[i].load(&saved)) {
       int absorbed_by = this->store_.restore(i, saved);
       if (absorbed_by >= 0) {
-        ESP_LOGI(TAG, "Learned copy of fixed=%" PRIu64 " in slot %u dropped: already in slot %d", saved.fixed,
-                 (unsigned) (i + 1), absorbed_by + 1);
+        ESP_LOGI(TAG, "Learned copy of %s fixed=%" PRIu64 " in slot %u dropped: already in slot %d",
+                 protocol_name(slot_protocol(saved)), saved.fixed, (unsigned) (i + 1), absorbed_by + 1);
         dirty.push_back(i);
         dirty.push_back((size_t) absorbed_by);
       }
@@ -216,9 +228,14 @@ void SecplusReceiverComponent::setup() {
 }
 
 void SecplusReceiverComponent::dump_config() {
-  ESP_LOGCONFIG(TAG, "Security+ 2.0 Receiver:");
+  ESP_LOGCONFIG(TAG,
+                "Security+ Receiver:\n"
+                "  Protocols: Security+ 1.0, Security+ 2.0\n"
+                "  Require repeat: 1.0 always, 2.0 %s",
+                YESNO(this->require_repeat_));
   LOG_TEXT_SENSOR("  ", "Remote ID", this->remote_id_sensor_);
   LOG_TEXT_SENSOR("  ", "Rolling Code", this->rolling_code_sensor_);
+  LOG_TEXT_SENSOR("  ", "Protocol", this->protocol_sensor_);
   if (!this->auth_enabled_) {
     ESP_LOGCONFIG(TAG, "  Authentication: disabled");
     return;
@@ -227,13 +244,14 @@ void SecplusReceiverComponent::dump_config() {
                 "  Authentication: enabled\n"
                 "    Learn slots: %u\n"
                 "    Static remotes: %u\n"
-                "    Counter window: %u\n"
+                "    Counter window: %u presses\n"
                 "    Learn timeout: %u ms",
                 (unsigned) this->store_.learn_slots(), (unsigned) (this->store_.size() - this->store_.learn_slots()),
                 (unsigned) this->window_, (unsigned) this->learn_timeout_ms_);
   for (size_t i = 0; i < this->store_.size(); i++) {
     if (this->store_.occupied(i)) {
-      ESP_LOGCONFIG(TAG, "    Slot %u%s: fixed=%" PRIu64, (unsigned) (i + 1), this->store_.is_static(i) ? " (static)" : "",
+      ESP_LOGCONFIG(TAG, "    Slot %u%s: Security+ %s fixed=%" PRIu64, (unsigned) (i + 1),
+                    this->store_.is_static(i) ? " (static)" : "", protocol_name(slot_protocol(this->store_.slot(i))),
                     this->store_.slot(i).fixed);
     }
   }
@@ -247,8 +265,10 @@ void SecplusReceiverComponent::publish_slot_(size_t index) {
     this->slot_sensors_[index]->publish_state("empty");
     return;
   }
-  char buf[24];
-  snprintf(buf, sizeof(buf), "%" PRIu64, this->store_.slot(index).fixed);
+  // A 2.0 remote shows its fixed code alone, as it did before 1.0 support.
+  const RemoteSlot &slot = this->store_.slot(index);
+  char buf[28];
+  snprintf(buf, sizeof(buf), "%s%" PRIu64, slot_protocol(slot) == Protocol::V1 ? "v1:" : "", slot.fixed);
   this->slot_sensors_[index]->publish_state(buf);
 }
 
@@ -332,17 +352,19 @@ void SecplusReceiverComponent::forget_all() {
   ESP_LOGI(TAG, "Forgot all learned remotes");
 }
 
-void SecplusReceiverComponent::handle_learn_(uint64_t fixed, uint32_t rolling) {
+void SecplusReceiverComponent::handle_learn_(Protocol protocol, uint64_t fixed, uint32_t rolling) {
   int slot = -1;
-  switch (this->store_.learn(fixed, rolling, &slot)) {
+  switch (this->store_.learn(protocol, fixed, rolling, &slot)) {
     case LearnResult::PENDING:
-      ESP_LOGI(TAG, "Learn: heard fixed=%" PRIu64 ", press the same button again to confirm", fixed);
+      ESP_LOGI(TAG, "Learn: heard Security+ %s fixed=%" PRIu64 ", press the same button again to confirm",
+               protocol_name(protocol), fixed);
       break;
     case LearnResult::LEARNED: {
       this->cancel_timeout("learn");
       this->save_slot_(slot);
-      ESP_LOGI(TAG, "Learned remote fixed=%" PRIu64 " into slot %d", fixed, slot + 1);
-      this->remote_learned_callback_.call(fixed, (uint8_t) (slot + 1));
+      ESP_LOGI(TAG, "Learned Security+ %s remote fixed=%" PRIu64 " into slot %d", protocol_name(protocol), fixed,
+               slot + 1);
+      this->remote_learned_callback_.call(fixed, (uint8_t) (slot + 1), (uint8_t) protocol);
       if (this->fire_event_) {
         char buf[24];
         std::map<std::string, std::string> data;
@@ -350,6 +372,7 @@ void SecplusReceiverComponent::handle_learn_(uint64_t fixed, uint32_t rolling) {
         data["fixed_data"] = buf;
         snprintf(buf, sizeof(buf), "%d", slot + 1);
         data["slot"] = buf;
+        data["protocol"] = protocol_name(protocol);
         this->fire_homeassistant_event("esphome.secplus_remote_learned", data);
       }
       break;
@@ -374,8 +397,88 @@ void SecplusReceiverComponent::handle_learn_(uint64_t fixed, uint32_t rolling) {
 
 bool SecplusReceiverComponent::on_receive(remote_base::RemoteReceiveData data) {
   const std::vector<int32_t> &raw = data.get_raw_data();
+  // Both decoders read the same pulses. Neither can mistake the other's
+  // frames for its own: 2.0 needs its Manchester preamble, 1.0 needs exactly
+  // 41 pulses of 0.5, 1.0 or 1.5 ms.
   this->decode_raw_(raw.data(), raw.size());
+  this->decode_v1_raw_(raw.data(), raw.size());
   return true;
+}
+
+void SecplusReceiverComponent::decode_v1_raw_(const int32_t *pulses, int n_pulses) {
+  // remote_receiver normally delivers each frame as its own burst. Splitting
+  // at long lows also handles a receiver whose `idle` time is longer than the
+  // silence between frames.
+  int start = 0;
+  for (int i = 0; i <= n_pulses; i++) {
+    const bool gap = i == n_pulses || pulses[i] <= -V1_GAP_US;
+    if (!gap) {
+      continue;
+    }
+    if (i > start) {
+      this->v1_frame_(pulses + start, i - start);
+    }
+    start = i + 1;
+  }
+}
+
+void SecplusReceiverComponent::v1_frame_(const int32_t *pulses, int n_pulses) {
+  uint8_t symbols[V1_PAYLOAD_SYMBOLS];
+  const int frame_id = v1_slice_frame(pulses, n_pulses, symbols);
+  if (frame_id == 0) {
+    // Not a 1.0 frame: noise, a 2.0 transmission, or a frame that lost or
+    // gained pulses. A stored frame 1 is left alone; it expires by itself.
+    return;
+  }
+  ESP_LOGD(TAG, "Security+ 1.0 frame #%d received", frame_id);
+
+  const uint32_t now = millis();
+  if (frame_id == 1) {
+    memcpy(this->v1_frame1_, symbols, sizeof(this->v1_frame1_));
+    this->v1_frame1_valid_ = true;
+    this->v1_frame1_ms_ = now;
+    return;
+  }
+
+  // Frame 2: usable only with a recent complete frame 1.
+  const bool have_frame1 = this->v1_frame1_valid_;
+  const bool fresh = have_frame1 && (now - this->v1_frame1_ms_) <= V1_PAIR_TIMEOUT_MS;
+  this->v1_frame1_valid_ = false;  // a frame 1 is used once, whatever happens next
+  if (!fresh) {
+    ESP_LOGD(TAG, "Security+ 1.0 frame 2 %s, discarding", have_frame1 ? "is too late for the stored frame 1" : "without frame 1");
+    return;
+  }
+
+  uint32_t rolling = 0;
+  uint32_t fixed = 0;
+  decode_v1(this->v1_frame1_, symbols, &rolling, &fixed);  // always returns 0
+  if (!v1_rolling_valid(rolling)) {
+    ESP_LOGD(TAG, "Security+ 1.0 frames decode to an impossible rolling code, discarding");
+    return;
+  }
+
+  // decode_v1 checks nothing, so a 1.0 code always needs a second packet,
+  // whatever require_repeat is set to.
+  if (!this->confirm_repeat_(this->v1_pending_, fixed, rolling, 0)) {
+    ESP_LOGD(TAG, "Security+ 1.0 fixed=%u rolling=%u decoded once, waiting for a repeat", (unsigned) fixed,
+             (unsigned) rolling);
+    return;
+  }
+
+  this->publish_(Protocol::V1, rolling, fixed, 0, 0);
+}
+
+bool SecplusReceiverComponent::confirm_repeat_(PendingCode &pending, uint64_t fixed, uint32_t rolling,
+                                               uint32_t data) {
+  const uint32_t now = millis();
+  const bool repeated = pending.valid && pending.fixed == fixed && pending.rolling == rolling &&
+                        pending.data == data && (now - pending.ms) <= REPEAT_WINDOW_MS;
+  pending.valid = true;
+  pending.fixed = fixed;
+  pending.rolling = rolling;
+  pending.data = data;
+  pending.ms = now;
+  return repeated;
 }
 
 void SecplusReceiverComponent::decode_raw_(const int32_t *pulses, int n_pulses) {
@@ -485,34 +588,33 @@ void SecplusReceiverComponent::end_frame_(int gap_level) {
   if (this->require_repeat_) {
     // decode_v2 has little validation, so a corrupted pair can decode to a
     // plausible wrong code. Act only on a code seen in two packets in a row.
-    const uint32_t now = millis();
-    const bool repeated = this->pending_valid_ && this->pending_fixed_ == fixed &&
-                          this->pending_rolling_ == rolling && this->pending_data_ == payload &&
-                          (now - this->pending_ms_) <= REPEAT_WINDOW_MS;
-    this->pending_valid_ = true;
-    this->pending_fixed_ = fixed;
-    this->pending_rolling_ = rolling;
-    this->pending_data_ = payload;
-    this->pending_ms_ = now;
-    if (!repeated) {
+    if (!this->confirm_repeat_(this->pending_, fixed, rolling, payload)) {
       ESP_LOGD(TAG, "fixed=%" PRIu64 " rolling=%u decoded once, waiting for a repeat", fixed, (unsigned) rolling);
       return;
     }
   }
 
-  this->publish_(rolling, fixed, payload, frame_type);
+  this->publish_(Protocol::V2, rolling, fixed, payload, frame_type);
 }
 
-void SecplusReceiverComponent::publish_(uint32_t rolling, uint64_t fixed, uint32_t data, uint8_t frame_type) {
+void SecplusReceiverComponent::publish_(Protocol protocol, uint32_t rolling, uint64_t fixed, uint32_t data,
+                                        uint8_t frame_type) {
 
     // Attempt to get the remote id and the button from the fixed data
     uint8_t button = (fixed >> 32) & 0xf;
     uint64_t remote_id = fixed & 0xf0ffffffffULL;
+    if (protocol == Protocol::V1) {
+        // As argilo/secplus reads a 1.0 remote: the lowest ternary digit is
+        // the button, the digits above the third are the remote. Keypads
+        // (third digit 0) are not parsed.
+        button = fixed % 3;
+        remote_id = fixed / 27;
+    }
 
     // Pull out the keypad, if any. This implementation is incomplete.
     // This isn't great: the keypad = 0 means close all doors.
     std::string pincode = "";
-    if (frame_type == 1) {   // 64-bit packet: data field is present
+    if (protocol == Protocol::V2 && frame_type == 1) {   // 64-bit packet: data field is present
         uint32_t byte1 = data >> 24;
         uint32_t byte2 = (data >> 16) & 0xff;
         uint32_t pin  = (byte2 << 8) | byte1;
@@ -532,9 +634,11 @@ void SecplusReceiverComponent::publish_(uint32_t rolling, uint64_t fixed, uint32
 
     // Have we seen this fixed+rolling?
     // TODO: decode data and include in last seen
-    bool already_seen = rolling == this->last_rolling && fixed == this->last_fixed;
+    const int last = protocol == Protocol::V1 ? 1 : 0;
+    bool already_seen = rolling == this->last_rolling[last] && fixed == this->last_fixed[last];
 
-    ESP_LOGD(TAG, "fixed=%" PRIu64 " remote_id=%" PRIu64 " rolling=%u button=%u %s%s data=0x%08X frame_type=%u %s",
+    ESP_LOGD(TAG, "protocol=%s fixed=%" PRIu64 " remote_id=%" PRIu64 " rolling=%u button=%u %s%s data=0x%08X frame_type=%u %s",
+        protocol_name(protocol),
         fixed,
         remote_id,
         rolling,
@@ -551,8 +655,8 @@ void SecplusReceiverComponent::publish_(uint32_t rolling, uint64_t fixed, uint32
     }
 
     // To catch duplicates
-    this->last_fixed = fixed;
-    this->last_rolling = rolling;
+    this->last_fixed[last] = fixed;
+    this->last_rolling[last] = rolling;
 
     // Authentication: allowlist + rolling-counter replay protection.
     // While learn mode is open nothing authenticates, so enrolling a remote
@@ -562,9 +666,9 @@ void SecplusReceiverComponent::publish_(uint32_t rolling, uint64_t fixed, uint32
     int slot = -1;  // 0-based index into the store
     if (this->auth_enabled_) {
         if (this->store_.learning()) {
-            this->handle_learn_(fixed, rolling);
+            this->handle_learn_(protocol, fixed, rolling);
         } else {
-            switch (this->store_.check(fixed, rolling, this->window_, &slot)) {
+            switch (this->store_.check(protocol, fixed, rolling, this->window_, &slot)) {
                 case AuthResult::AUTHENTICATED:
                     authenticated = true;
                     this->save_slot_(slot);
@@ -572,10 +676,10 @@ void SecplusReceiverComponent::publish_(uint32_t rolling, uint64_t fixed, uint32
                     break;
                 case AuthResult::REJECTED: {
                     const uint32_t stored = this->store_.slot(slot).rolling;
-                    const uint32_t ahead = (rolling - stored) & ROLLING_MASK;
-                    if (ahead >= 1 && ahead < FORWARD_LIMIT) {
+                    const uint32_t ahead = (rolling - stored) & rolling_mask(protocol);
+                    if (ahead >= 1 && ahead < forward_limit(protocol)) {
                         ESP_LOGW(TAG,
-                                 "Rejected remote in slot %d: rolling=%u is more than %u ahead of stored %u. "
+                                 "Rejected remote in slot %d: rolling=%u is more than %u presses ahead of stored %u. "
                                  "Open learn mode and press the remote twice to resync",
                                  slot + 1, (unsigned) rolling, (unsigned) this->window_, (unsigned) stored);
                     } else {
@@ -595,12 +699,13 @@ void SecplusReceiverComponent::publish_(uint32_t rolling, uint64_t fixed, uint32
 
     // Call the on_remote_received callback
     // TODO: send pincode, too?
-    this->remote_received_callback_.call(fixed, remote_id, button, rolling);
+    this->remote_received_callback_.call(fixed, remote_id, button, rolling, (uint8_t) protocol);
 
     if (authenticated) {
-        this->authenticated_callback_.call(fixed, remote_id, button, rolling, (uint8_t) (slot + 1));
+        this->authenticated_callback_.call(fixed, remote_id, button, rolling, (uint8_t) (slot + 1),
+                                           (uint8_t) protocol);
     } else if (rejected) {
-        this->rejected_callback_.call(fixed, rolling, (uint8_t) (slot + 1));
+        this->rejected_callback_.call(fixed, rolling, (uint8_t) (slot + 1), (uint8_t) protocol);
     }
 
     char buf[24];
@@ -624,6 +729,10 @@ void SecplusReceiverComponent::publish_(uint32_t rolling, uint64_t fixed, uint32
         this->button_sensor_->publish_state(buf);
     }
 
+    if (this->protocol_sensor_ != nullptr) {
+        this->protocol_sensor_->publish_state(protocol_name(protocol));
+    }
+
 
     if (this->fire_event_) {
         ESP_LOGD(TAG,"Sent 'esphome.secplus_received' event to Home Assistant.");
@@ -642,6 +751,8 @@ void SecplusReceiverComponent::publish_(uint32_t rolling, uint64_t fixed, uint32
 
         snprintf(buf, sizeof(buf), "%u", (unsigned) button);
         data["button"] = buf;
+
+        data["protocol"] = protocol_name(protocol);
 
         if ( pincode.length() > 0 ) {
             data["pincode"] = pincode.c_str();

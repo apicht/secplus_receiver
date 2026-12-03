@@ -1,7 +1,7 @@
 # secplus_receiver — ESPHome External Component
 
-An ESPHome external component that decodes **Security+ 2.0** rolling-code
-transmissions from Chamberlain, LiftMaster, Craftsman and other knock-off garage door remotes
+An ESPHome external component that decodes **Security+ 2.0** and
+**Security+ 1.0** rolling-code transmissions from Chamberlain, LiftMaster, Craftsman and other knock-off garage door remotes
 using a **CC1101** sub-GHz transceiver and ESPHome's `remote_receiver`.
 
 Purpose: Remote transmitters are widely available, very inexpensive and can have
@@ -17,10 +17,11 @@ and "Rolling Code" entities are set up.
 
 | Entity Name | Value |
 |---|---|
-| **Fixed Data** | 40-bit fixed remote identifier |
+| **Fixed Data** | Fixed remote identifier (40 bits for 2.0, 20 ternary digits for 1.0) |
 | **Rolling Code** | Current rolling code counter |
 | **Remote ID** | Attempted parse of the remote's specific ID |
 | **Button ID** | Attempted parse of the individual button pressed |
+| **Protocol** | `1.0` or `2.0`, for the code the other entities show (`protocol_sensor:`, off by default) |
 
 The "Fixed Data" should be unique to the remote + specific button pushed.
 The fixed data may be broken into two parts which typically holds the remote's ID
@@ -29,7 +30,7 @@ remote manufactures. That is why those entites are disabled by default.
 
 This can also send an event to Home Assistant when a button press is detected. This is disabled by default.
 The event is "esphome.secplus_received" and includes in the event data:
-"fixed_data", "rolling_code", "remote_id", and "button". This is useful if you want to trigger on a button
+"fixed_data", "rolling_code", "remote_id", "button", and "protocol" ("1.0" or "2.0"). This is useful if you want to trigger on a button
 press AND have all the data at the same time. (Triggering on a sensor may mean the other sensors are not in sync at
 that instant.) This is the best way to see if a button has been pressed since just triggering on the fixed data
 will only trigger a state change if a _different_ button/remote was pushed first.
@@ -54,6 +55,9 @@ and passes it to the decoder. The decoder assembles two-frame packet pairs and
 calls [`decode_v2()`](https://github.com/argilo/secplus) from the
 [argilo/secplus](https://github.com/argilo/secplus) C library to extract the
 remote ID and rolling code.
+
+Security+ 1.0 frames are looked for in the same pulses; see
+[Security+ 1.0](#security-10) below.
 
 ```
 CC1101 GDO0 ──► remote_receiver (on_raw) ──► id(receiver).process(x)
@@ -146,6 +150,92 @@ secplus_receiver:
 
 ---
 
+## Security+ 1.0
+
+Both protocols are always decoded, with no option to set. Every trigger and
+event says which protocol a code came in on, and an enrolled remote is matched
+on protocol and fixed code together, so a 1.0 code never matches a 2.0 remote
+that happens to have the same number, or the other way round.
+
+Why it is here: some car transmitters (HomeLink) learn a Security+ 1.0 remote
+as a proper rolling code but store a Security+ 2.0 remote as one fixed packet
+and replay it, which the counter check rightly rejects after the first use.
+
+### The signal
+
+Security+ 1.0 is OOK with three pulse widths: 0.5, 1.0 and 1.5 ms. Every
+symbol lasts 2.0 ms, a low part followed by a high part, and the width of the
+high part gives the value: 0.5 ms = 0, 1.0 ms = 1, 1.5 ms = 2. A frame is one
+ID symbol (0 for frame 1, 2 for frame 2) and 20 payload symbols. A packet is
+frame 1 followed by frame 2, about 100 ms apart, and it repeats about every
+200 ms while the button is held.
+
+`remote_receiver` delivers each frame as its own burst of exactly 41 pulses.
+[`decode_v1()`](https://github.com/argilo/secplus) turns the 40 payload
+symbols of a pair into a fixed code and a 32-bit rolling code.
+
+### What protects against a wrong decode
+
+`decode_v1()` checks nothing: any 40 symbols decode to some code. These are
+the only guards, so all of them are strict:
+
+* A frame must be exactly 41 pulses. One more or one fewer and it is dropped.
+* Every pulse must be within 150 µs of 0.5, 1.0 or 1.5 ms, and the low part
+  of each symbol must match its high part.
+* Frame 2 is paired only with a complete frame 1 received at most 250 ms
+  earlier, and a frame 1 is used once.
+* A pair that decodes to an odd rolling code is dropped. The lowest bit is
+  never transmitted, so no transmitter sends one.
+* **The same code must be decoded from two packets in a row**, at most 1.5
+  seconds apart. For 1.0 this is always on, whatever `require_repeat` says.
+
+### The rolling code
+
+A 1.0 remote adds 3 to its counter on every press (per the
+[argilo/secplus](https://github.com/argilo/secplus) documentation, and as
+seen on the bench), and the
+lowest bit is not transmitted. The receiver therefore sees even values that
+rise by 2 and 4 in turn. `window` is counted in presses, so for a 1.0 remote
+the receiver accepts a code up to `3 × window + 1` counts ahead. That is
+exactly `window` presses whichever way the untransmitted bit falls. The same
+goes for the 16-press limit between the two presses in learn mode.
+
+### Remote ID and button
+
+For a 1.0 code, **Button ID** is the lowest ternary digit of the fixed code
+(`fixed % 3`) and **Remote ID** is `fixed / 27`, as argilo/secplus reads a
+remote. 1.0 keypads are decoded like any other code; their PIN is not
+extracted.
+
+### What has and has not been tested
+
+* Measured on real hardware: one clone remote in 1.0 mode at 315 MHz, with a
+  XIAO ESP32-C6 and a CC1101. The pulse widths, the 41-pulse bursts and the
+  frame spacing above come from that capture.
+* Tested on the same hardware: learn and authentication with that clone
+  remote, and with one car's HomeLink transmitter that had been trained from
+  it. The car sends its own fixed code, so it is enrolled as a remote of its
+  own. Both transmitters sent on 315 MHz and both showed the counter rising
+  by 2 and 4 in turn.
+* Not tested: a genuine Security+ 1.0 remote, and 310 or 390 MHz. A 1.0
+  transmitter is not known to be limited to 315 MHz; set `frequency:` to
+  what yours uses.
+* Not tested on real hardware: a counter passing the top of its 32-bit range.
+  The receiver treats the counter as wrapping to zero, and the tests cover
+  that. If a transmitter does something else there, its next press is
+  rejected and the remote has to be learned again.
+* A 1.0 code needs two packets in a row, about 0.2 seconds apart. A
+  configuration that switches the receiver between frequencies every few
+  seconds missed most short presses on the bench; with the receiver fixed on
+  one frequency none were missed.
+* The radio receives one frequency at a time. A 1.0 and a 2.0 remote on
+  different frequencies need the frequency changed or a second receiver.
+* If `remote_receiver`'s `idle` is raised above the 60 ms of silence between
+  frames, several frames arrive in one burst. The decoder splits them at any
+  low of 5 ms or more, so that also works.
+
+---
+
 ## Authentication (optional)
 
 By default every decoded remote is reported, and a recorded transmission can
@@ -153,7 +243,7 @@ simply be replayed. Enabling `authentication` adds an allowlist of enrolled
 remotes and rolling-counter replay protection, the same kind of check a real
 opener performs.
 
-> **Security limit:** Security+ 2.0 has no secret key. Anyone who captures a
+> **Security limit:** Neither Security+ 2.0 nor 1.0 has a secret key. Anyone who captures a
 > single transmission can compute the next valid code, and no receiver can
 > prevent that. Treat this as replay protection, not strong authentication.
 >
@@ -186,22 +276,27 @@ secplus_receiver:
     learn_timeout: 30s   # how long learn mode stays open, default 30s, minimum 1s
     slot_sensors: true   # create a "Remote Slot N" text sensor per slot, default true
     remotes:             # optional: fixed codes that are always enrolled
-      - 70678577664
+      - 70678577664        # a plain number is a Security+ 2.0 fixed code
+      - fixed: 1234567890  # a Security+ 1.0 remote
+        protocol: 1.0
   on_authenticated:
     then:
       - logger.log:
-          format: "Authenticated remote in slot %u, button %u"
-          args: [slot, button]
+          format: "Authenticated remote in slot %u, button %u, Security+ %u.0"
+          args: [slot, button, protocol]
 ```
 
 To accept every default, write `authentication: {}`.
 
 ### How a press is checked
 
-* The fixed code must be enrolled, either learned into a slot or listed under
-  `remotes:`.
-* The rolling code must be 1 to `window` counts ahead of the last accepted
-  code for that remote. Anything else, including a replay, is rejected.
+* The fixed code must be enrolled for the protocol it arrived on, either
+  learned into a slot or listed under `remotes:`.
+* The rolling code must be ahead of the last accepted code for that remote,
+  by at most `window` presses. Anything else, including a replay, is
+  rejected. A press is 1 count for a 2.0 remote and 3 counts for a 1.0
+  remote, so `window: 1024` accepts up to 1024 counts ahead for 2.0 and 3072
+  for 1.0.
 * The accepted counter is written to flash immediately, so it survives a
   power cut.
 * The code must be decoded from two packets in a row (see below).
@@ -237,8 +332,11 @@ remote_receiver:
 * ESP8266, RP2040, ESP32-C2 and ESP32-C61 do not have these options and need
   no change.
 
-This is on by default when `authentication:` is configured and off otherwise.
-Set it explicitly with the top-level option:
+For Security+ 2.0 this is on by default when `authentication:` is configured
+and off otherwise. For Security+ 1.0 it is always on, because a 1.0 packet
+carries no check of its own. The buffer sizes above concern 2.0 only: a 1.0
+frame is 41 pulses and arrives as its own burst. Set it explicitly for 2.0
+with the top-level option:
 
 ```yaml
 secplus_receiver:
@@ -300,7 +398,8 @@ api:
 ```
 
 Each "Remote Slot N" sensor shows the fixed code stored in that slot, or
-`empty`. Slots hold codes, not names; map slots to people in your automations.
+`empty`. A Security+ 1.0 remote is shown as `v1:` followed by its fixed code;
+a 2.0 remote is shown as the number alone. Slots hold codes, not names; map slots to people in your automations.
 Remotes listed under `remotes:` are numbered after the learnable slots, have
 no sensor, and can only be removed by editing the YAML. Their slot numbers
 therefore change if you change `max_remotes`.
@@ -314,6 +413,10 @@ only been tested on ESP32. On ESP8266 and RP2040, ESPHome stores saved state
 in creation order rather than by name, so changing `max_remotes`, the
 `remotes:` list, or other components that save state can discard the stored
 remotes and counters.
+
+Slots saved by a version without Security+ 1.0 support load as 2.0 remotes,
+with their counters. Going back to such a version is different: it would read
+a learned 1.0 slot as a 2.0 remote, so forget the 1.0 slots first.
 
 Lowering `max_remotes` hides the remotes in the removed slots without erasing
 them. Raising it again brings them back with the counters they had, so forget
@@ -331,31 +434,42 @@ out within hours.
 
 | Trigger | Variables |
 |---|---|
-| `on_authenticated` | `fixed_data`, `remote_id`, `button`, `rolling`, `slot` |
-| `on_rejected` | `fixed_data`, `rolling`, `slot` (an enrolled remote sent a code outside the window, for example a replay of an older code) |
-| `on_remote_learned` | `fixed_data`, `slot` |
+| `on_remote_received` | `fixed_data`, `remote_id`, `button`, `rolling`, `protocol` |
+| `on_authenticated` | `fixed_data`, `remote_id`, `button`, `rolling`, `slot`, `protocol` |
+| `on_rejected` | `fixed_data`, `rolling`, `slot`, `protocol` (an enrolled remote sent a code outside the window, for example a replay of an older code) |
+| `on_remote_learned` | `fixed_data`, `slot`, `protocol` |
+
+`protocol` is the number `1` for Security+ 1.0 and `2` for Security+ 2.0. In
+the Home Assistant events it is the text `1.0` or `2.0`.
 
 `on_remote_received`, the sensors and the `esphome.secplus_received` event
 still fire for every remote. With authentication enabled the event also
 carries `authenticated` (`true` / `false`) and, when authenticated, `slot`.
 With `fire_homeassistant_event: true`, learning a remote fires
-`esphome.secplus_remote_learned` with `fixed_data` and `slot`.
+`esphome.secplus_remote_learned` with `fixed_data`, `slot` and `protocol`.
+
+If an automation outside this component matches on `fixed_data` alone, check
+`protocol` as well: a 1.0 and a 2.0 remote can have the same number.
 
 ### Tests
 
 Neither test suite needs an ESP32 or a radio.
 
-**Unit tests** for the slot and counter logic:
+**Unit tests** for the slot and counter logic, and for the Security+ 1.0
+pulse slicer:
 
 ```
 c++ -std=c++17 -Wall -Wextra -o /tmp/test_remote_store tests/test_remote_store.cpp && /tmp/test_remote_store
+c++ -std=c++17 -Wall -Wextra -o /tmp/test_secplus_v1 tests/test_secplus_v1.cpp && /tmp/test_secplus_v1
 ```
 
 **End-to-end tests** build the component for ESPHome's native `host` platform
 and drive it over the real native API, the way Home Assistant would. Remote
-presses are injected as genuine Security+ 2.0 pulse trains, so decoding,
+presses are injected as genuine Security+ 2.0 and 1.0 pulse trains, so decoding,
 frame pairing, authentication, learn mode, forgetting, the triggers, keypad
-frames, and persistence across a hard kill are all covered. Requires `esphome` and a C++
+frames, and persistence across a hard kill are all covered. For 1.0 that
+includes noisy, truncated and mistimed frames, and a 1.0 code that must not
+match a 2.0 remote. Requires `esphome` and a C++
 compiler on Linux or macOS:
 
 ```
@@ -377,7 +491,8 @@ Set the `cc1101:` block's `frequency:` to match your remotes:
 | `315.00MHz` | Older LiftMaster and Craftsman remotes |
 | `310.00MHz` | Some regional and older variants |
 
-Security+ 2.0 can use all three frequencies.
+Security+ 2.0 can use all three frequencies. Security+ 1.0 was tested at
+315 MHz only; see [Security+ 1.0](#security-10).
 
 ### Troubleshooting: presses are received but never decode
 
@@ -427,7 +542,8 @@ secplus_receiver/
             ├── __init__.py           ← config schema + build-time downloader
             ├── secplus_receiver.h    ← SecplusReceiverComponent C++ class
             ├── remote_store.h        ← enrolled-remote table (authentication)
-            └── secplus_receiver.cpp  ← Manchester / Security+ 2.0 frame decoder
+            ├── secplus_v1.h          ← Security+ 1.0 pulse slicer
+            └── secplus_receiver.cpp  ← frame decoders for both protocols
             # secplus.c & secplus.h are downloaded here at build time
 ```
 ---
@@ -459,7 +575,7 @@ As a result, much of this README looks AI generated, because it is.
 
 ## Credits
 
-- Security+ 2.0 decoding: [argilo/secplus](https://github.com/argilo/secplus)
+- Security+ 2.0 and 1.0 decoding: [argilo/secplus](https://github.com/argilo/secplus)
   by Clayton Smith (GPL-3.0)
 
 ## License
