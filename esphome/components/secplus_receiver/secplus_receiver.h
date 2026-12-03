@@ -137,10 +137,11 @@ class SecplusReceiverComponent
   bool fire_event_{false};
   bool require_repeat_{false};
 
-  // To prevent/limit duplicates
-  Protocol last_protocol{Protocol::V2};
-  uint64_t last_fixed{0};
-  uint32_t last_rolling{0};
+  // To prevent/limit duplicates: the last code published, per protocol
+  // ([0] = 2.0, [1] = 1.0), so that a packet of one protocol in between does
+  // not make a repeat of the other look new.
+  uint64_t last_fixed[2]{0, 0};
+  uint32_t last_rolling[2]{0, 0};
 
   CallbackManager<void(uint64_t, uint64_t, uint8_t, uint32_t, uint8_t)> remote_received_callback_{};
   CallbackManager<void(uint64_t, uint64_t, uint8_t, uint32_t, uint8_t, uint8_t)> authenticated_callback_{};

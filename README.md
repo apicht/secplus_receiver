@@ -196,8 +196,9 @@ A 1.0 remote adds 3 to its counter on every press (per the
 seen on the bench), and the
 lowest bit is not transmitted. The receiver therefore sees even values that
 rise by 2 and 4 in turn. `window` is counted in presses, so for a 1.0 remote
-it is multiplied by 3; the same goes for the 16-press limit between the two
-presses in learn mode.
+the receiver accepts a code up to `3 × window + 1` counts ahead. That is
+exactly `window` presses whichever way the untransmitted bit falls. The same
+goes for the 16-press limit between the two presses in learn mode.
 
 ### Remote ID and button
 

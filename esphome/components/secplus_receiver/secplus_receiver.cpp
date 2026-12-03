@@ -634,7 +634,8 @@ void SecplusReceiverComponent::publish_(Protocol protocol, uint32_t rolling, uin
 
     // Have we seen this fixed+rolling?
     // TODO: decode data and include in last seen
-    bool already_seen = rolling == this->last_rolling && fixed == this->last_fixed && protocol == this->last_protocol;
+    const int last = protocol == Protocol::V1 ? 1 : 0;
+    bool already_seen = rolling == this->last_rolling[last] && fixed == this->last_fixed[last];
 
     ESP_LOGD(TAG, "protocol=%s fixed=%" PRIu64 " remote_id=%" PRIu64 " rolling=%u button=%u %s%s data=0x%08X frame_type=%u %s",
         protocol_name(protocol),
@@ -654,9 +655,8 @@ void SecplusReceiverComponent::publish_(Protocol protocol, uint32_t rolling, uin
     }
 
     // To catch duplicates
-    this->last_protocol = protocol;
-    this->last_fixed = fixed;
-    this->last_rolling = rolling;
+    this->last_fixed[last] = fixed;
+    this->last_rolling[last] = rolling;
 
     // Authentication: allowlist + rolling-counter replay protection.
     // While learn mode is open nothing authenticates, so enrolling a remote

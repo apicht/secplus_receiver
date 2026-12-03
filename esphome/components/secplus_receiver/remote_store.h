@@ -47,13 +47,20 @@ static const uint32_t FORWARD_LIMIT = (ROLLING_MASK + 1) / 2;
 // A 2.0 remote adds 1 to its counter per press. A 1.0 remote adds 3 (argilo/
 // secplus README), and its lowest bit is not transmitted, so the receiver
 // sees steps of 2 and 4 in turn. The window and the learn step limit are
-// given in presses and multiplied by this, so they cover the same number of
-// presses for both protocols.
+// given in presses and converted with counts_for_presses(), so they cover
+// the same number of presses for both protocols.
 static const uint32_t COUNTS_PER_PRESS_V1 = 3;
 
 inline uint32_t rolling_mask(Protocol p) { return p == Protocol::V1 ? ROLLING_MASK_V1 : ROLLING_MASK; }
 inline uint32_t forward_limit(Protocol p) { return rolling_mask(p) / 2 + 1; }
-inline uint32_t counts_per_press(Protocol p) { return p == Protocol::V1 ? COUNTS_PER_PRESS_V1 : 1; }
+// The furthest the received counter can be ahead after `presses` presses.
+// For 1.0, n presses show as 3n counts when n is even and as 3n - 1 or 3n + 1
+// when n is odd (the dropped bit), so the limit is 3n + 1. That admits n
+// presses whichever way the dropped bit falls and never n + 1, which show as
+// at least 3n + 2.
+inline uint32_t counts_for_presses(Protocol p, uint32_t presses) {
+  return p == Protocol::V1 ? presses * COUNTS_PER_PRESS_V1 + 1 : presses;
+}
 
 static const uint8_t SLOT_OCCUPIED = 0x01;     // slot holds a remote
 static const uint8_t SLOT_HAS_COUNTER = 0x02;  // rolling field is valid
@@ -171,7 +178,7 @@ class RemoteStore {
     RemoteSlot &s = this->slots_[idx];
     if (s.flags & SLOT_HAS_COUNTER) {
       uint32_t ahead = (rolling - s.rolling) & mask;
-      if (ahead < 1 || ahead > window * counts_per_press(protocol)) {
+      if (ahead < 1 || ahead > counts_for_presses(protocol, window)) {
         return AuthResult::REJECTED;
       }
     }
@@ -205,7 +212,7 @@ class RemoteStore {
     uint32_t step = (rolling - this->candidate_rolling_) & mask;
     bool confirmed = this->candidate_valid_ && this->candidate_protocol_ == protocol &&
                      this->candidate_fixed_ == fixed && step >= 1 &&
-                     step <= LEARN_MAX_STEP * counts_per_press(protocol);
+                     step <= counts_for_presses(protocol, LEARN_MAX_STEP);
     if (!confirmed) {
       this->candidate_valid_ = true;
       this->candidate_protocol_ = protocol;

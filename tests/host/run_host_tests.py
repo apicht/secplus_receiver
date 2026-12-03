@@ -692,6 +692,14 @@ async def test_v1_and_v2_do_not_match_each_other(dev: Device) -> None:
     expect_auth(await dev.press(V1_STATIC, 300), None)
     expect_auth(await dev.press_v1(V1_STATIC, 300), 4)
     expect_auth(await dev.press(V1_STATIC, 302), None)
+    # A 2.0 packet in between does not make the 1.0 code just accepted look
+    # new: more packets of the same press are still duplicates, not a replay.
+    start = len(dev.events)
+    await dev.inject_v1(V1_STATIC, 300, V1_REAL_PRESS)
+    await asyncio.sleep(0.3)
+    assert not [e for e in dev.events[start:] if e.service == "esphome.secplus_received"], dev.events[start:]
+    assert ("rejected", "1") not in dev.protocol_events(start)
+    expect_auth(await dev.press_v1(V1_STATIC + 1, 60), None)  # another 1.0 code in between
     expect_auth(await dev.press_v1(V1_STATIC, 300), None)  # replay
     expect_auth(await dev.press_v1(V1_STATIC, 302), 4)
 

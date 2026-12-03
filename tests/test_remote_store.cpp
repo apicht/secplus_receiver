@@ -452,7 +452,8 @@ static void test_v1_learn_needs_two_presses_of_the_same_protocol() {
     edge.init(1);
     edge.start_learn();
     edge.learn(V1, REMOTE_V1, 1000, &slot);
-    CHECK(edge.learn(V1, REMOTE_V1, 1000 + LEARN_MAX_STEP * PRESS_V1 + over, &slot) ==
+    // Rolling values are even: an odd one never reaches the store.
+    CHECK(edge.learn(V1, REMOTE_V1, 1000 + LEARN_MAX_STEP * PRESS_V1 + 2 * over, &slot) ==
           (over ? LearnResult::PENDING : LearnResult::LEARNED));
   }
 }
@@ -473,7 +474,7 @@ static void test_v1_window_and_replay() {
 
   // The window is in presses: WINDOW presses ahead is the last one accepted.
   uint32_t last = 1008;
-  CHECK(store.check(V1, REMOTE_V1, last + WINDOW * PRESS_V1 + 1, WINDOW, &slot) == AuthResult::REJECTED);
+  CHECK(store.check(V1, REMOTE_V1, last + WINDOW * PRESS_V1 + 2, WINDOW, &slot) == AuthResult::REJECTED);
   CHECK(store.slot(0).rolling == last);
   CHECK(store.check(V1, REMOTE_V1, last + WINDOW * PRESS_V1, WINDOW, &slot) == AuthResult::AUTHENTICATED);
   // The same window for a 2.0 remote is WINDOW counts, not three times that.
@@ -526,6 +527,52 @@ static void test_v1_counter_is_32_bits() {
 // What the receiver sees of a counter that adds 3 per press and wraps at 32
 // bits: the lowest bit is not sent.
 static uint32_t v1_seen(uint32_t counter) { return counter & 0xFFFFFFFEu; }
+
+// The window is in presses for any `window`, odd ones included. n presses of
+// a real remote show as 3n counts, or 3n - 1 or 3n + 1 when n is odd.
+static void test_v1_window_is_in_presses() {
+  const uint8_t flags = SLOT_OCCUPIED | SLOT_HAS_COUNTER | SLOT_PROTOCOL_V1;
+  int slot = -1;
+  for (uint32_t window : {1u, 2u, 3u, 5u, 16u, 1023u, 1024u, 65535u}) {
+    // Both positions in the 2/4 cycle: the stored counter is an even or an
+    // odd real counter with its lowest bit dropped.
+    for (uint32_t start : {600000u, 600003u}) {
+      // Every press heard, and only every `window`-th press heard.
+      for (uint32_t heard_every : {1u, window}) {
+        RemoteStore store;
+        store.init(1);
+        store.restore(0, RemoteSlot{REMOTE_V1, v1_seen(start), flags});
+        uint32_t counter = start;
+        bool all = true;
+        for (int i = 0; i < 12; i++) {
+          counter += heard_every * PRESS_V1;
+          all = all && store.check(V1, REMOTE_V1, v1_seen(counter), window, &slot) == AuthResult::AUTHENTICATED;
+        }
+        CHECK(all);
+      }
+      // One press more than the window is rejected and changes nothing.
+      RemoteStore store;
+      store.init(1);
+      store.restore(0, RemoteSlot{REMOTE_V1, v1_seen(start), flags});
+      const uint32_t beyond = v1_seen(start + (window + 1) * PRESS_V1);
+      CHECK(store.check(V1, REMOTE_V1, beyond, window, &slot) == AuthResult::REJECTED);
+      CHECK(store.slot(0).rolling == v1_seen(start));
+      CHECK(store.check(V1, REMOTE_V1, v1_seen(start + window * PRESS_V1), window, &slot) ==
+            AuthResult::AUTHENTICATED);
+    }
+  }
+  // Learn: the confirming press may be LEARN_MAX_STEP presses on, not one more.
+  for (uint32_t start : {600000u, 600003u}) {
+    for (uint32_t over = 0; over <= 1; over++) {
+      RemoteStore store;
+      store.init(1);
+      store.start_learn();
+      store.learn(V1, REMOTE_V1, v1_seen(start), &slot);
+      CHECK(store.learn(V1, REMOTE_V1, v1_seen(start + (LEARN_MAX_STEP + over) * PRESS_V1), &slot) ==
+            (over ? LearnResult::PENDING : LearnResult::LEARNED));
+    }
+  }
+}
 
 // A transmitter a few hundred presses below 2^32 is pressed until its counter
 // has gone past zero. (That a real transmitter wraps this way is assumed.)
@@ -659,6 +706,7 @@ int main() {
   test_v1_learn_needs_two_presses_of_the_same_protocol();
   test_v1_window_and_replay();
   test_v1_counter_is_32_bits();
+  test_v1_window_is_in_presses();
   test_v1_counter_wraps_past_zero();
   test_v1_restore_from_flash();
 
