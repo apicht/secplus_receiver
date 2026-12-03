@@ -192,7 +192,8 @@ the only guards, so all of them are strict:
 ### The rolling code
 
 A 1.0 remote adds 3 to its counter on every press (per the
-[argilo/secplus](https://github.com/argilo/secplus) documentation), and the
+[argilo/secplus](https://github.com/argilo/secplus) documentation, and as
+seen on the bench), and the
 lowest bit is not transmitted. The receiver therefore sees even values that
 rise by 2 and 4 in turn. `window` is counted in presses, so for a 1.0 remote
 it is multiplied by 3; the same goes for the 16-press limit between the two
@@ -210,9 +211,22 @@ extracted.
 * Measured on real hardware: one clone remote in 1.0 mode at 315 MHz, with a
   XIAO ESP32-C6 and a CC1101. The pulse widths, the 41-pulse bursts and the
   frame spacing above come from that capture.
-* Not tested: a genuine Security+ 1.0 remote, a car's own 1.0 transmissions,
-  and 310 or 390 MHz. A 1.0 transmitter is not known to be limited to
-  315 MHz; set `frequency:` to what yours uses.
+* Tested on the same hardware: learn and authentication with that clone
+  remote, and with one car's HomeLink transmitter that had been trained from
+  it. The car sends its own fixed code, so it is enrolled as a remote of its
+  own. Both transmitters sent on 315 MHz and both showed the counter rising
+  by 2 and 4 in turn.
+* Not tested: a genuine Security+ 1.0 remote, and 310 or 390 MHz. A 1.0
+  transmitter is not known to be limited to 315 MHz; set `frequency:` to
+  what yours uses.
+* Not tested on real hardware: a counter passing the top of its 32-bit range.
+  The receiver treats the counter as wrapping to zero, and the tests cover
+  that. If a transmitter does something else there, its next press is
+  rejected and the remote has to be learned again.
+* A 1.0 code needs two packets in a row, about 0.2 seconds apart. A
+  configuration that switches the receiver between frequencies every few
+  seconds missed most short presses on the bench; with the receiver fixed on
+  one frequency none were missed.
 * The radio receives one frequency at a time. A 1.0 and a 2.0 remote on
   different frequencies need the frequency changed or a second receiver.
 * If `remote_receiver`'s `idle` is raised above the 60 ms of silence between
